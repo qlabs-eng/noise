@@ -19,13 +19,6 @@ def emit(raw, sources, out, layer_row, head, rows, channels, T: gl.constexpr,
         gl.store(out + (slot * ROWS * T + row) * 8 + head, projection)
 
 
-@torch.compile(dynamic=False)
-def parameter_response(logits, projection):
-    z = logits.float()
-    delta = (torch.sigmoid(z + 0.1) - torch.sigmoid(z - 0.1)) / 0.1
-    return delta * projection
-
-
 def arguments(capture):
     ids = capture.inputs['transformer.wte']
     sources = tuple(capture.outputs[f'value_embeds.{i}'] for i in (1, 3, 5, 7))

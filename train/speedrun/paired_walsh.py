@@ -15,8 +15,8 @@ def _pack(Reader6, Reader7, Writer6, Writer7, Frame, Output, BR: tl.constexpr):
         reader, writer = Reader7, Writer7
     index = row[:, None] * 512 + col[None, :]
     sign = tl.load(Frame + col).to(tl.float32)
-    r = fwht._butterfly(tl.load(reader + index).to(tl.float32) * sign[None, :], col, BR, 512)
-    w = fwht._butterfly(tl.load(writer + index).to(tl.float32) * sign[None, :], col, BR, 512)
+    r = fwht._butterfly(tl.load(reader + index).to(tl.float32) * sign[None, :], BR)
+    w = fwht._butterfly(tl.load(writer + index).to(tl.float32) * sign[None, :], BR)
     lo = r.to(tl.float16).to(tl.uint16, bitcast=True).to(tl.uint32)
     hi = w.to(tl.float16).to(tl.uint16, bitcast=True).to(tl.uint32)
     tl.store(Output + layer * 2048 * 512 + index, (lo | (hi << 16)).to(tl.int32, bitcast=True))
@@ -26,7 +26,7 @@ def _pack(Reader6, Reader7, Writer6, Writer7, Frame, Output, BR: tl.constexpr):
 def packed_weights(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor,
                    frame: torch.Tensor) -> torch.Tensor:
     out = torch.empty((2, 2048, 512), dtype=torch.int32, device=a.device)
-    _pack[(512, 2)](a, b, c, d, frame, out, 4, num_warps=4)
+    _pack[(1024, 2)](a, b, c, d, frame, out, 2, num_warps=2)
     return out
 
 

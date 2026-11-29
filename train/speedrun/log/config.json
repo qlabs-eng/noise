@@ -14,22 +14,25 @@
     },
     "batch_history_sign": -1,
     "average_knots": 48,
+    "early_short_cut_updates": 128,
+    "short_cut_updates": 704,
+    "post_switch_long_qk_boost": 1.25,
     "late_cut_decay_multiplier": 0.0,
     "cut_batch": 8,
     "wide_rows": 16,
     "wide_from": 0.0,
     "wide_lr_scale": 1.2,
     "wide_anvil_scale": 1.2,
-    "lr": 0.0028,
+    "lr": 0.00336,
     "betas": [
       0.4,
       0.98
     ],
-    "warmdown": 0.55,
+    "warmdown": 0.7,
     "final": 0.35,
-    "anvil_lr": 0.036,
+    "anvil_lr": 0.05,
     "anvil_wd": 2.25,
-    "fast_weight": 1.0,
+    "fast_weight": 0.65,
     "polar_margin": 1.1,
     "fc_sigma": 0.05,
     "route_k_late": 64,
@@ -37,16 +40,14 @@
     "depth_query_low": 20,
     "depth_query_high": 28,
     "depth_query_panel": 1024,
-    "query_sample_group": 64,
     "chain_sigma": 0.014,
-    "chain_depth_roots": [
-      4,
-      6
-    ],
     "chain_pps_floor": 0.25,
     "joint_root_groups": [
       [
         4
+      ],
+      [
+        5
       ],
       [
         6
@@ -64,9 +65,9 @@
     "resid_rate_gain": 0.3429971702850177,
     "x0_rate_gain": 1.3719886811400708
   },
-  "steps": 1073,
-  "epoch_updates": 1073,
+  "steps": 1043,
+  "epoch_updates": 1043,
   "train_rows": 14648,
-  "upstream": "qlabs-eng/noise@de9732b9882fdc21ff9be566f6f577f37be500a1",
+  "upstream": "qlabs-eng/noise@38ede4198585896cd9219fefc618caee46d18a60",
   "torch_version": "2.10.0+cu128"
 }

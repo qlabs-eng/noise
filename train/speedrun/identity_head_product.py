@@ -1,14 +1,8 @@
-"""The Identity phase's loss and lm_head gradient: every logit's finite-difference response times the head's input."""
+"""The Identity phase's lm_head gradient: every logit's finite-difference response times the head's input, written in
+bf16 into the wire that value_row_owners.reduce_early all-reduces."""
 import torch
-
-import cap_lookup
-
-
-def prepare(raw, y, tables):
-    loss, response = cap_lookup.run(raw, y, tables)
-    return loss.mean(), response
 
 
 @torch.compile(dynamic=False)
 def staged_product(hidden, response, out):
-    out.copy_(torch.mm(hidden.to(torch.float16).T, response, out_dtype=torch.float32) * .015625)
+    out.copy_((torch.mm(hidden.to(torch.float16).T, response, out_dtype=torch.float32) * .015625).to(torch.bfloat16))

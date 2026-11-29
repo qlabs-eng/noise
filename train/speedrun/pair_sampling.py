@@ -1,15 +1,17 @@
-"""Root 4's positions: a fixed-count systematic sample along a Morton order of each row's input and target tokens."""
+"""Root 4's positions: a fixed-count systematic sample along a Morton order of each row's input and target tokens,
+weighted by the inverse inclusion probability."""
 import torch
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def _plan(Size, Offset, Order, Indices, Inverse, N: tl.constexpr, K: tl.constexpr,
-          Floor: tl.constexpr, Q: tl.constexpr):
+def _plan_positions(Size, Offset, Order, Indices, Inverse, TakeAll, N: tl.constexpr, K: tl.constexpr,
+                  Floor: tl.constexpr, Q: tl.constexpr):
+    r = tl.program_id(0)
     pos = tl.arange(0, N)
-    permutation = tl.load(Order + pos).to(tl.int32)
-    size = tl.load(Size + pos).to(tl.float64)
+    permutation = tl.load(Order + r * N + pos).to(tl.int32)
+    size = tl.load(Size + r * N + pos).to(tl.float64)
     total = tl.sum(size, 0)
     share = Floor / N + (1.0 - Floor) * size / total
     share = tl.where(total > 0.0, share, 1.0 / N)
@@ -34,23 +36,29 @@ def _plan(Size, Offset, Order, Indices, Inverse, N: tl.constexpr, K: tl.constexp
         prefix = tl.cumsum(capacity, 0)
         ticks += tl.minimum(prefix, deficit) - tl.minimum(prefix - capacity, deficit)
         cdf = tl.cumsum(ticks, 0)
-    shift = tl.floor(tl.load(Offset) * Q).to(tl.int64)
+    shift = tl.floor(tl.load(Offset + r) * Q).to(tl.int64)
     # In a systematic draw, this interval contains a ticket if its first
     # phase-matching tick lies below the interval's upper endpoint.
     picked = ((shift - (cdf - ticks)) & (Q - 1)) < ticks
     key = tl.sort(tl.where(picked, permutation * N + pos, N * N), descending=False)
     mass = tl.gather(ticks, key % N, 0)
-    tl.store(Indices + pos, (key // N).to(tl.int64), pos < K)
-    tl.store(Inverse + pos, (Q / mass.to(tl.float64)).to(tl.float32), pos < K)
+    chosen = (key // N).to(tl.int64)
+    tl.store(Indices + r * K + pos, chosen, pos < K)
+    tl.store(TakeAll + r * K + pos, chosen + r * N, pos < K)
+    tl.store(Inverse + r * K + pos, (Q / mass.to(tl.float64)).to(tl.float32), pos < K)
 
 
-def plan(size, offset, count, floor, order):
-    length = size.numel()
-    inside = torch.empty(count, dtype=torch.int64, device=size.device)
-    inverse = torch.empty((count, 1), dtype=torch.float32, device=size.device)
-    _plan[(1,)](size, offset, order, inside, inverse, length, count, floor,
-                1 << 24, num_warps=8, enable_fp_fusion=False)
-    return inside, inverse
+def plan_positions(sizes, offsets, count, floor, orders):
+    """sizes: (rows, N) float64, offsets: (rows,) float64, orders: (rows, N) int16. Returns inside: (rows, count) int64,
+    inverse: (rows * count, 1) float32, take_all: (rows * count,) int64 (inside as indices into the flattened batch)."""
+    rows, length = sizes.shape
+    inside = torch.empty((rows, count), dtype=torch.int64, device=sizes.device)
+    take_all = torch.empty((rows * count,), dtype=torch.int64, device=sizes.device)
+    inverse = torch.empty((rows * count, 1), dtype=torch.float32, device=sizes.device)
+    _plan_positions[(rows,)](sizes.contiguous(), offsets.contiguous(), orders.contiguous(),
+                           inside, inverse, take_all, length, count, floor, 1 << 24,
+                           num_warps=8, enable_fp_fusion=False)
+    return inside, inverse, take_all
 
 
 @triton.jit

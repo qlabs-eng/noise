@@ -1,189 +1,152 @@
-"""Gluon (Hopper) kernel for a chain replay's root visit:
-each move is the signed step along a frame direction, so the routed gate change comes from the precomputed projection
-of the c_fc rows on the frame, and the output adds the move itself; the stored output is also summed against the
-next block's clean input.
+"""Gluon (Hopper) kernel for Root 4's visit of block 4 on the shared (P, 512) frame.
 
-Persistent CTAs walk tiles of BM = 64 moves of one token. Per tile: gather q = Proj[routes, moves] (move-contiguous),
-form the relu^2 change and store it to shared memory as the output wgmma's A operand; stream Wo[routes] chunks of 64
-columns through a cp.async ring; per chunk add step * frame (its bf16 chunk TMA-loaded into the output staging slot),
-scale, write back into the slot and send out by TMA.
+Each move is the signed step along a frame row, so the routed gate change comes from the precomputed projection of
+the c_fc rows on the frame. The visit's output, (step * frame row + change @ Wo[routes]) * scale, is not formed
+here (visit_chain3 rebuilds it per chunk). The kernel writes the change (n, P, 64) bf16 and the inverse RMS of the
+next block's input, clean (q_inv0: (n,)) and moved by the output (q_inv: (n, P)). The moved one needs the output's
+dot product with that input and its sum of squares; they come from the token's 64 x 64 Gram of the routed writer
+rows (bf16), those rows' products with the input (u) and with the frame (j4, bf16), and the input's product with
+the frame (xh5), taking each frame row's squared norm as 512.
 """
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import (
-    async_copy as cp, fence_async_shared, mbarrier, tma, warpgroup_mma, warpgroup_mma_wait)
+    async_copy as cp, fence_async_shared, tma, warpgroup_mma, warpgroup_mma_wait)
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from visit_chain import _bf16, _issue_rows, _rbf16
-
-# NS: Wo ring slots, NST: output staging slots, CTAS: CTAs per SM (shared memory permitting)
-ROOT_CONFIG = dict(NS=2, NST=3, CTAS=4, maxnreg=128)
+from visit_chain import _bf16
 
 
 @gluon.jit
-def _frame_issue(frame_desc, fbar, stg, k, move0, c, pred, NBYTES: gl.constexpr, BK: gl.constexpr):
-    """TMA load of frame chunk (moves move0.., columns c) into staging slot k % NST."""
-    slot = k % stg.shape[0]
-    mbarrier.expect(fbar.index(slot), NBYTES, pred=pred)
-    tma.async_copy_global_to_shared(frame_desc, [move0, c * BK], fbar.index(slot), stg.index(slot), pred=pred)
-
-
-@gluon.jit
-def _root_chunk(out, c, it, step, scale, token, row0, move0, nxt_move0, nxt_tile, nxt_token, TILES, q0, q1, nx, NextX,
-    out_desc, frame_desc, fbar, stg, ocols, KC: gl.constexpr, NST: gl.constexpr, BM: gl.constexpr, BK: gl.constexpr,
-    D: gl.constexpr, mma2: gl.constexpr):
-    """Output chunk c's epilogue: + step * frame chunk (in staging slot k % NST), scale, back into the slot, out by TMA;
-    the slot of chunk k - 1 refills with frame chunk k + NST - 1 once its store has left."""
-    k = it * KC + c
-    slot = k % NST
-    mbarrier.wait(fbar.index(slot), (k // NST) & 1)
-    old = step * stg.index(slot).load(mma2).to(gl.float32)  # frame entries are +-1: exact
-    value = _rbf16(old + _rbf16(out))
-    stored = _rbf16(value * scale)
-    result = _bf16(stored)  # exact
-    # nx: next_x's chunk c, loaded a chunk ahead; the next one goes in flight
-    q0 += gl.sum(stored * nx[None, :], 1)
-    q1 += gl.sum(stored * stored, 1)
-    nx = gl.load(NextX + gl.where(c + 1 < KC, token, nxt_token) * D + ((c + 1) % KC) * BK + ocols)
-    stg.index(slot).store(result)  # each warp rewrites the rows it read
-    fence_async_shared()
-    gl.thread_barrier()
-    tma.async_copy_shared_to_global(out_desc, [row0, c * BK], stg.index(slot))
-    tma.store_wait(1)
-    ahead = c + NST - 1
-    _frame_issue(frame_desc, fbar, stg, k + NST - 1, gl.where(ahead < KC, move0, nxt_move0), ahead % KC,
-      (ahead < KC) | (nxt_tile < TILES), BM * BK * 2, BK)
-    return q0, q1, nx
-
-
-@gluon.jit
-def _root_kernel(out_desc, frame_desc, change_desc, Steps, Proj, Wo, Routes, Clean, Inv0, Inv, Scale, NextX, Stats, TILES,
-    P: gl.constexpr, D: gl.constexpr, R: gl.constexpr, NS: gl.constexpr, NST: gl.constexpr,
-    num_warps: gl.constexpr):
+def _root_kernel(change_desc, Proj, J4, Wo, Routes, Clean, Inv0, Inv, Steps, Scale, NextX, XH5, QInv0, QInv,
+    P: gl.constexpr):
+    """One CTA per token: the Gram, u and the input's sum of squares in 4 slabs of 128 columns, then P // 64 tiles of
+    64 moves, each tile's fp32 projections (in w_stage's memory, free by then) and bf16 j4 columns loaded by cp.async
+    a tile ahead."""
     BM: gl.constexpr = 64
-    BK: gl.constexpr = 64
-    KC: gl.constexpr = D // BK
-    MT: gl.constexpr = P // BM
-    G = gl.num_programs(0)
-    pid = gl.program_id(0)
+    GROUP_PROBES: gl.constexpr = P // BM
+    token = gl.program_id(0)
 
-    csm = gl.allocate_shared_memory(gl.bfloat16, [BM, R], gl.NVMMASharedLayout.get_default_for([BM, R], gl.bfloat16))
-    wsm = gl.allocate_shared_memory(gl.bfloat16, [NS, R, BK],
-      gl.NVMMASharedLayout.get_default_for([R, BK], gl.bfloat16))
-    # output staging slots: slot of chunk k (per tile KC chunks, numbered across tiles) first receives the frame chunk
-    # by TMA, then the output, which leaves by TMA; it refills with frame chunk k + NST once that store has left
-    stg = gl.allocate_shared_memory(gl.bfloat16, [NST, BM, BK], out_desc.layout)
-    fbar = gl.allocate_shared_memory(gl.int64, [NST, 1], mbarrier.MBarrierLayout())
-    for i in gl.static_range(NST):
-        mbarrier.init(fbar.index(i), count=1)
-    for i in gl.static_range(NST - 1):
-        _frame_issue(frame_desc, fbar, stg, i, (pid % MT) * BM, i, True, BM * BK * 2, BK)
+    w_stage = gl.allocate_shared_memory(gl.bfloat16, [64, 128],
+      gl.NVMMASharedLayout.get_default_for([64, 128], gl.bfloat16))
+    gram_sm = gl.allocate_shared_memory(gl.bfloat16, [64, 64],
+      gl.NVMMASharedLayout.get_default_for([64, 64], gl.bfloat16))
+    csm = gl.allocate_shared_memory(gl.bfloat16, [2, 64, 64], change_desc.layout)
+    nx_sm = gl.allocate_shared_memory(gl.bfloat16, [8, 128],
+      gl.NVMMASharedLayout.get_default_for([8, 128], gl.bfloat16))
+    sm_q = w_stage._reinterpret(gl.float32, [64, 64], gl.SwizzledSharedLayout(4, 1, 8, [1, 0]))
+    sm_j = gl.allocate_shared_memory(gl.bfloat16, [64, 64],
+      gl.NVMMASharedLayout.get_default_for([64, 64], gl.bfloat16))
 
-    g_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [num_warps, 1], [1, 0])
-    rr = gl.arange(0, R, gl.SliceLayout(1, g_layout))
-    cols = gl.arange(0, BK, gl.SliceLayout(0, g_layout))
-    chosen = gl.load(Routes + (pid // MT) * R + rr).to(gl.int32)
-    for i in gl.static_range(NS - 1):
-        _issue_rows(wsm.index(i), Wo + chosen * D, cols, i * BK)
-
-    # q tiles move-contiguous (Proj is (F, P)); the output wgmma's accumulator layout
-    q_layout: gl.constexpr = gl.BlockedLayout([4, 1], [16, 2], [1, num_warps], [0, 1])
-    mma2: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[num_warps, 1],
-      instr_shape=[16, BK, 16])
-    qrows = gl.arange(0, BM, gl.SliceLayout(1, q_layout))
-    qcols = gl.arange(0, R, gl.SliceLayout(0, q_layout))
-    orows = gl.arange(0, BM, gl.SliceLayout(1, mma2))
-    ocols = gl.arange(0, BK, gl.SliceLayout(0, mma2))
+    layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
+    copy_q: gl.constexpr = gl.BlockedLayout([1, 4], [2, 16], [4, 1], [1, 0])
+    mma1: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 64, 16])
+    small: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 8, 16])
+    r = gl.arange(0, 64, gl.SliceLayout(1, layout))
+    cols = gl.arange(0, 128, gl.SliceLayout(0, layout))
+    vrows = gl.arange(0, 8, gl.SliceLayout(1, layout))
+    jcols = gl.arange(0, 64, gl.SliceLayout(0, layout))
+    rq = gl.arange(0, 64, gl.SliceLayout(1, copy_q))
+    dq = gl.arange(0, 64, gl.SliceLayout(0, copy_q))
+    mr = gl.arange(0, 64, gl.SliceLayout(1, mma1))
+    mc = gl.arange(0, 64, gl.SliceLayout(0, mma1))
+    u_cols = gl.arange(0, 8, gl.SliceLayout(0, small))
+    z8 = gl.zeros([8, 128], gl.bfloat16, layout)
+    zero64 = gl.zeros([64, 64], gl.float32, mma1)
     scale = gl.load(Scale).to(gl.float32)
-    zero = gl.zeros([BM, BK], gl.float32, mma2)
+    scale2 = scale * scale
+    sq_nx = scale * 0.0
 
-    nx = gl.load(NextX + (pid // MT) * D + ocols)
-    # the first tile's projection gather; later tiles' are in flight under the previous tile's GEMM
-    q = gl.load(Proj + gl.load(Routes + (pid // MT) * R + qcols).to(gl.int32)[None, :] * P
-      + ((pid % MT) * BM + qrows)[:, None])
-    it = 0
-    for tile in range(pid, TILES, G):
-        token = tile // MT
-        move0 = (tile % MT) * BM
-        row0 = token * P + move0
-        base = (it * KC) % NS
-        nxt_tile = tile + G
-        nxt_token = gl.where(nxt_tile < TILES, nxt_tile // MT, token)
-        nxt_move0 = (nxt_tile % MT) * BM
-        chosen_next = gl.load(Routes + nxt_token * R + rr).to(gl.int32)
-        wo_rows = Wo + chosen * D
-
-        # gate change from the projection: moved = bf16(q * bf16(step)), the relu^2 change at the clean h
-        step = gl.load(Steps + token)
-        moved = _rbf16(q * step.to(gl.bfloat16).to(gl.float32))
-        inv = gl.load(Inv + row0 + qrows)
-        inv0 = gl.load(Inv0 + token)
-        h = gl.load(Clean + token * R + qcols).to(gl.float32)
-        dh = inv[:, None] * moved + (inv / inv0 - 1)[:, None] * h[None, :]
-        up = gl.maximum(h[None, :] + dh, 0)
-        down = gl.maximum(h[None, :], 0)
-        gl.thread_barrier()  # the previous tile's output wgmmas (waited) are done with csm in every warp
-        csm.store(_bf16((up - down) * (up + down)))
+    a = gl.load(Routes + token * 64 + r).to(gl.int32)
+    src_q = gl.load(Routes + token * 64 + rq).to(gl.int32)
+    gram = gl.zeros([64, 64], gl.float32, mma1)
+    u_acc = gl.zeros([64, 8], gl.float32, small)
+    for slab in gl.static_range(4):
+        offset = (slab * 128 + cols)[None, :]
+        cp.async_copy_global_to_shared(w_stage, Wo + a[:, None] * 512 + offset)
+        cp.commit_group()
+        nx_f = gl.load(NextX + token * 512 + slab * 128 + cols)
+        sq_nx += gl.sum(nx_f * nx_f, 0)
+        nx_hi = nx_f.to(gl.bfloat16)
+        nx_lo = (nx_f - nx_hi.to(gl.float32)).to(gl.bfloat16)
+        nx_mat = gl.where((vrows == 0)[:, None], nx_hi[None, :],
+                 gl.where((vrows == 1)[:, None], nx_lo[None, :], z8))
+        nx_sm.store(nx_mat)
+        cp.wait_group(0)
         fence_async_shared()
         gl.thread_barrier()
-        # the change (BM x R bf16) out by TMA
-        tma.async_copy_shared_to_global(change_desc, [row0, 0], csm)
+        gram = warpgroup_mma(w_stage, w_stage.permute((1, 0)), gram, is_async=True)
+        u_acc = warpgroup_mma(w_stage, nx_sm.permute((1, 0)), u_acc, is_async=True)
+        gram, u_acc = warpgroup_mma_wait(0, deps=[gram, u_acc])
+        gl.thread_barrier()
 
-        q0 = gl.zeros([BM], gl.float32, gl.SliceLayout(1, mma2))
-        q1 = gl.zeros([BM], gl.float32, gl.SliceLayout(1, mma2))
-        q = gl.load(Proj + gl.load(Routes + nxt_token * R + qcols).to(gl.int32)[None, :] * P
-          + (nxt_move0 + qrows)[:, None])
-        for c in range(KC):
-            cp.wait_group(NS - 2)
-            fence_async_shared()
-            gl.thread_barrier()
-            _issue_rows(wsm.index((base + c + NS - 1) % NS),
-              gl.where(c + NS - 1 < KC, wo_rows, Wo + chosen_next * D), cols, ((c + NS - 1) % KC) * BK)
-            out = warpgroup_mma(csm, wsm.index((base + c) % NS), zero, use_acc=False, is_async=True)
-            out = warpgroup_mma_wait(0, deps=[out])
-            q0, q1, nx = _root_chunk(out, c, it, step, scale, token, row0, move0, nxt_move0, nxt_tile, nxt_token,
-              TILES, q0, q1, nx, NextX, out_desc, frame_desc, fbar, stg, ocols, KC, NST, BM, BK, D, mma2)
-        stats_rows = Stats + (row0 + orows).to(gl.int64) * 2
-        gl.store(stats_rows, q0)
-        gl.store(stats_rows + 1, q1)
-        chosen = chosen_next
-        it += 1
+    eps: gl.constexpr = 1.1920928955078125e-7
+    q_inv0 = gl.rsqrt(sq_nx * (1.0 / 512.0) + eps)
+    gl.store(QInv0 + token, q_inv0)
+
+    gram_sm.store(_bf16(gram))
+    u_row = gl.sum(gl.where((u_cols < 2)[None, :], u_acc, 0.0), 1)
+    u_vec = gl.convert_layout(u_row, gl.SliceLayout(0, mma1))
+
+    cp.async_copy_global_to_shared(sm_q, Proj + (src_q[:, None] * P + dq[None, :]))
+    cp.async_copy_global_to_shared(sm_j, J4 + (a[:, None] * P + jcols[None, :]))
+    cp.commit_group()
+
+    step = gl.load(Steps + token)
+    inv0 = gl.load(Inv0 + token)
+    rcp_inv0 = 1.0 / inv0
+    two_step = 2.0 * step
+    h = gl.load(Clean + token * 64 + mc).to(gl.float32)
+    down = gl.maximum(h, 0.0)
+    step2_512 = step * step * 512.0
+
+    for probe in range(GROUP_PROBES):
+        move = probe * BM
+        row0 = token * P + move
+        inv = gl.load(Inv + row0 + mr)
+        cp.wait_group(0)
+        fence_async_shared()
+        gl.thread_barrier()
+        q = sm_q.permute((1, 0)).load(mma1)
+        j = sm_j.permute((1, 0)).load(mma1).to(gl.float32)
+        gl.thread_barrier()
+        if probe + 1 < GROUP_PROBES:
+            cp.async_copy_global_to_shared(sm_q, Proj + (src_q[:, None] * P + (move + BM + dq)[None, :]))
+            cp.async_copy_global_to_shared(sm_j, J4 + (a[:, None] * P + (move + BM + jcols)[None, :]))
+            cp.commit_group()
+        dh = (inv * step)[:, None] * q + (inv * rcp_inv0 - 1.0)[:, None] * h[None, :]
+        up = gl.maximum(h[None, :] + dh, 0.0)
+        resp_f = (up - down[None, :]) * (up + down[None, :])
+        response = _bf16(resp_f)
+        slot = probe & 1
+        csm.index(slot).store(response)
+        fence_async_shared()
+        gl.thread_barrier()
+        tma.async_copy_shared_to_global(change_desc, [row0, 0], csm.index(slot))
+        g_c = warpgroup_mma(csm.index(slot), gram_sm, zero64, use_acc=False, is_async=True)
+        xh = gl.load(XH5 + row0 + mr)
+        q0 = scale * (step * xh + gl.sum(resp_f * u_vec[None, :], 1))
+        j_term = two_step * gl.sum(resp_f * j, 1)
+        g_c = warpgroup_mma_wait(0, deps=[g_c])
+        q1 = scale2 * (step2_512 + j_term + gl.sum(resp_f * g_c, 1))
+        q_inv = gl.rsqrt((sq_nx + 2.0 * q0 + q1) * (1.0 / 512.0) + eps)
+        gl.store(QInv + (row0 + mr).to(gl.int64), q_inv)
+        tma.store_wait(1)
     tma.store_wait(0)
-    cp.wait_group(0)
-    for i in gl.static_range(NST):
-        mbarrier.invalidate(fbar.index(i))
 
 
-@torch.library.custom_op('visit_kernel::fused_root_visit_change', mutates_args=())
-def fused_root_visit_change(steps: torch.Tensor, basis: torch.Tensor, projection: torch.Tensor, wo: torch.Tensor,
-    routes: torch.Tensor, clean: torch.Tensor, inv0: torch.Tensor, inv: torch.Tensor, scale: torch.Tensor,
-    next_x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The root visit, which also writes the routed change (n, P, R) bf16 (the output GEMM's A operand) and sums
-    the output against next_x, the next block's clean input: (out (n, P, D) bf16, change, stats). R = 64."""
-    n, p, d, r = steps.shape[0], basis.shape[0], wo.shape[1], routes.shape[1]
-    assert p % 64 == 0 and d % 64 == 0 and r == 64
-    cfg = dict(ROOT_CONFIG)
-    ctas = cfg.pop('CTAS')
-    out = torch.empty((n, p, d), device=wo.device, dtype=torch.bfloat16)
+def fused_root_visit_change(steps, projection, j4, wo, routes, clean, inv0, inv, scale, next_x, xh5):
+    """Root 4's visit of block 4: (change (n, P, 64) bf16, q_inv0 (n,), q_inv (n, P)), the last two the inverse RMS
+    of next_x and of next_x moved by each move's output. projection = c_fc @ frame.T (fp32), j4 = c_proj.T @
+    frame.T (bf16), xh5 = next_x @ frame.T."""
+    n, p, d, r = steps.shape[0], projection.shape[1], wo.shape[1], routes.shape[1]
+    assert p % 64 == 0 and d == 512 and r == 64
     change = torch.empty((n, p, r), device=wo.device, dtype=torch.bfloat16)
-    stats = torch.empty((n, p, 2, 1), device=wo.device, dtype=torch.float32)
-    layout = gl.NVMMASharedLayout.get_default_for([64, 64], gl.bfloat16)
-    out_desc = TensorDescriptor.from_tensor(out.view(-1, d), [64, 64], layout)
+    q_inv0 = torch.empty((n,), device=wo.device, dtype=torch.float32)
+    q_inv = torch.empty((n, p), device=wo.device, dtype=torch.float32)
     change_desc = TensorDescriptor.from_tensor(change.view(n * p, r), [64, r],
       gl.NVMMASharedLayout.get_default_for([64, r], gl.bfloat16))
-    tiles, sms = n * (p // 64), torch.cuda.get_device_properties(wo.device).multi_processor_count
-    f32 = lambda z: z.float().contiguous()
-    frame_desc = TensorDescriptor.from_tensor(basis.to(torch.bfloat16).contiguous(), [64, 64], layout)
-    _root_kernel[(min(tiles, ctas * sms),)](out_desc, frame_desc, change_desc, f32(steps),
-      f32(projection), wo.contiguous(), routes.contiguous(), f32(clean), f32(inv0), f32(inv), scale,
-      f32(next_x), stats, tiles, p, d, r, num_warps=4, **cfg)
-    return out, change, stats
-
-
-@fused_root_visit_change.register_fake
-def _(steps, basis, projection, wo, routes, clean, inv0, inv, scale, next_x):
-    n, p, d, r = steps.shape[0], basis.shape[0], wo.shape[1], routes.shape[1]
-    return (torch.empty((n, p, d), device=wo.device, dtype=torch.bfloat16),
-      torch.empty((n, p, r), device=wo.device, dtype=torch.bfloat16),
-      torch.empty((n, p, 2, 1), device=wo.device, dtype=torch.float32))
+    _root_kernel[(n,)](change_desc, projection, j4, wo, routes, clean, inv0, inv, steps, scale, next_x, xh5,
+      q_inv0, q_inv, p, num_warps=4, maxnreg=128)
+    return change, q_inv0, q_inv

@@ -1,6 +1,6 @@
-"""Pieces the Gluon (Hopper) chain kernels share (visit_chain3.py, terminal_panels.py): the cp.async ring of routed
-rows, a block's gate and output chunks with the tile's delta kept in shared memory between them, the readout chunks
-and their sums, packed bf16 conversions, and the readout vectors split into bf16 parts for the tensor cores.
+"""Pieces of the Gluon (Hopper) chain kernel in visit_chain3.py: the cp.async issue of routed rows, a gate's sums and
+the routed change, the readout's sums, and split_parts, which splits vectors into bf16 parts for the tensor
+cores ahead of the kernel. The packed bf16 conversions (_bf16, _rbf16) also serve the other Gluon kernels.
 """
 import torch
 import triton
@@ -8,7 +8,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import (
-    async_copy as cp, fence_async_shared, mbarrier, tma, warpgroup_mma, warpgroup_mma_init, warpgroup_mma_wait)
+    async_copy as cp, warpgroup_mma_init, warpgroup_mma_wait)
 
 EPS = torch.finfo(torch.float32).eps
 
@@ -23,13 +23,6 @@ EPS = torch.finfo(torch.float32).eps
 def _issue_rows(buf, rows, cols, c0):
     cp.async_copy_global_to_shared(buf, rows[:, None] + (c0 + cols)[None, :])
     cp.commit_group()
-
-
-@gluon.jit
-def _reload(delta_desc, dbar, dsm, slot, c, row0, pred, NBYTES: gl.constexpr, BK: gl.constexpr):
-    """TMA of delta chunk c of the tile at row0 into shared memory slot `slot`."""
-    mbarrier.expect(dbar.index(slot), NBYTES, pred=pred)
-    tma.async_copy_global_to_shared(delta_desc, [row0, c * BK], dbar.index(slot), dsm.index(slot), pred=pred)
 
 
 @gluon.jit
@@ -83,40 +76,60 @@ def _row_sum(t, BM: gl.constexpr, BK: gl.constexpr):
 
 
 @triton.jit
-def _parts_kernel(S0, S1, S2, S3, Dst, Sq, D: tl.constexpr, NSRC: tl.constexpr, SPLIT: tl.constexpr,
-    SQ: tl.constexpr):
-    """Dst (n, 8, D) bf16: the token's NSRC fp32 vectors, each as SPLIT bf16 parts (row s * SPLIT + p; the parts sum
-    to the vector to the split's precision), other rows zero; SQ: Sq (n,) the first vector's sum of squares."""
+def _parts_kernel(XM, XB, V0, V1, V2, V3, XPM, SQM, XPB, SQB, VP, D: tl.constexpr):
+    """XPM, XPB (n, 8, D) bf16: x_m and x_b, each as 3 bf16 parts (rows 0-2; the parts sum to the vector to the
+    split's precision), other rows zero, with their sums of squares in SQM, SQB (n,); VP (n, 8, D) bf16: the four
+    readout vectors, each as 2 bf16 parts (rows 2 s, 2 s + 1)."""
     t = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, D)
-    out = Dst + t * 8 * D + cols
-    for s in tl.static_range(NSRC):
+    z = tl.zeros([D], tl.bfloat16)
+    xm = tl.load(XM + t * D + cols)
+    tl.store(SQM + t, tl.sum(xm * xm, 0))
+    om = XPM + t * 8 * D + cols
+    for q in tl.static_range(3):
+        p = xm.to(tl.bfloat16)
+        tl.store(om + q * D, p)
+        xm = xm - p.to(tl.float32)
+    for k in tl.static_range(3, 8):
+        tl.store(om + k * D, z)
+    xb = tl.load(XB + t * D + cols)
+    tl.store(SQB + t, tl.sum(xb * xb, 0))
+    ob = XPB + t * 8 * D + cols
+    for q in tl.static_range(3):
+        p = xb.to(tl.bfloat16)
+        tl.store(ob + q * D, p)
+        xb = xb - p.to(tl.float32)
+    for k in tl.static_range(3, 8):
+        tl.store(ob + k * D, z)
+    ov = VP + t * 8 * D + cols
+    for s in tl.static_range(4):
         if s == 0:
-            x = tl.load(S0 + t * D + cols)
+            v = tl.load(V0 + t * D + cols)
         elif s == 1:
-            x = tl.load(S1 + t * D + cols)
+            v = tl.load(V1 + t * D + cols)
         elif s == 2:
-            x = tl.load(S2 + t * D + cols)
+            v = tl.load(V2 + t * D + cols)
         else:
-            x = tl.load(S3 + t * D + cols)
-        if SQ and s == 0:
-            tl.store(Sq + t, tl.sum(x * x, 0))
-        for q in tl.static_range(SPLIT):
-            part = x.to(tl.bfloat16)
-            tl.store(out + (s * SPLIT + q) * D, part)
-            x = x - part.to(tl.float32)
-    for k in tl.static_range(NSRC * SPLIT, 8):
-        tl.store(out + k * D, tl.zeros([D], tl.bfloat16))
+            v = tl.load(V3 + t * D + cols)
+        p0 = v.to(tl.bfloat16)
+        tl.store(ov + (2 * s) * D, p0)
+        tl.store(ov + (2 * s + 1) * D, (v - p0.to(tl.float32)).to(tl.bfloat16))
 
 
-def split_parts(vectors, split, square=False):
-    """(n, 8, D) bf16 parts of up to 4 (n, D) fp32 vectors (_parts_kernel) and (square) the first's sums of squares."""
-    n, d = vectors[0].shape
-    dst = torch.empty((n, 8, d), device=vectors[0].device, dtype=torch.bfloat16)
-    sq = torch.empty((n,), device=vectors[0].device, dtype=torch.float32) if square else dst
-    srcs = list(vectors) + [vectors[0]] * (4 - len(vectors))
-    _parts_kernel[(n,)](*srcs, dst, sq, d, len(vectors), split, square, num_warps=4)
-    return dst, (sq if square else None)
+def split_parts(x_m, x_b, xl, target, mu, nu):
+    """The bf16 parts of blocks M's and B's inputs and of the four readout vectors, and the inputs' sums of squares
+    (_parts_kernel): (xpm, sqm, xpb, sqb, vp)."""
+    f32 = lambda z: z.float().contiguous()
+    x_m, x_b, xl, target, mu, nu = (f32(z) for z in (x_m, x_b, xl, target, mu, nu))
+    n, d = x_m.shape
+    dev = x_m.device
+    xpm = torch.empty((n, 8, d), device=dev, dtype=torch.bfloat16)
+    xpb = torch.empty((n, 8, d), device=dev, dtype=torch.bfloat16)
+    vp = torch.empty((n, 8, d), device=dev, dtype=torch.bfloat16)
+    sqm = torch.empty((n,), device=dev, dtype=torch.float32)
+    sqb = torch.empty((n,), device=dev, dtype=torch.float32)
+    _parts_kernel[(n,)](x_m, x_b, xl, target, mu, nu, xpm, sqm, xpb, sqb, vp, d, num_warps=4)
+    return xpm, sqm, xpb, sqb, vp
 
 
 @gluon.jit
@@ -127,14 +140,6 @@ def _rows_issue(buf, Src, token, pred, D: gl.constexpr, BK: gl.constexpr, num_wa
     cols = gl.arange(0, BK, gl.SliceLayout(0, lay))
     off = token.to(gl.int64) * 8 * D + ((rows % 8) * D + (rows // 8) * BK)[:, None] + cols[None, :]
     cp.async_copy_global_to_shared(buf, Src + off, mask=(cols < BK)[None, :] & pred)
-
-
-@gluon.jit
-def _diag_issue(dg, Diag, token, pred, D: gl.constexpr, num_warps: gl.constexpr):
-    """cp.async of the token's readout diag (fp32) into dg, no commit."""
-    lay: gl.constexpr = gl.BlockedLayout([4], [32], [num_warps], [0])
-    dd = gl.arange(0, D, lay)
-    cp.async_copy_global_to_shared(dg, Diag + token * D + dd, mask=(dd < D) & pred)
 
 
 @gluon.jit
@@ -159,46 +164,8 @@ def _gate_tc_done(acc, accx, moved_sq, sq, mma1: gl.constexpr, mmax: gl.constexp
 
 
 @gluon.jit
-def _readout_diag(dg, c, vcols: gl.constexpr):
-    return dg.index(c).load(vcols)
-
-
-@gluon.jit
-def _output_readout_tc(c, accr, s1, s5, delta_desc, dbar, dsm, wsm, v3, dg, change, zero, it, base,
-    wo_rows, next_rows, cols, nxt_row0, has_next,
-    BK: gl.constexpr, KC: gl.constexpr, NS: gl.constexpr, E: gl.constexpr, NBYTES: gl.constexpr,
-    mma2: gl.constexpr, mmax: gl.constexpr, BM: gl.constexpr = 64, VOFF: gl.constexpr = 0,
-    DOFF: gl.constexpr = 0):
-    """Block B's output chunk c (runtime c: dg is [*, BK] fp32, chunk c's diag in row DOFF + c), reduced to the readout
-    moments; its slot then takes the next tile's chunk c (base: the ring slot of the output's first item). The four
-    linear moments are one wgmma of the output chunk (A from registers, waited at once) against the vector parts
-    (accr columns 2k, 2k + 1: xl, target, mu, nu); v^2 and v^2 diag on the FMA pipes."""
-    cp.wait_group(NS - 2)
-    fence_async_shared()
-    gl.thread_barrier()
-    _issue_rows(wsm.index((base + c + NS - 1) % NS), gl.where(c + NS - 1 < KC, wo_rows, next_rows), cols,
-      ((c + NS - 1) % KC) * BK)
-    slot = (it * KC + c) % (KC + E)
-    old = dsm.index(slot).load(mma2)
-    out = warpgroup_mma(change, wsm.index((base + c) % NS), zero, use_acc=False, is_async=True)
-    out = warpgroup_mma_wait(0, deps=[out, change])[0]
-    value = (old.to(gl.float32) + out.to(gl.bfloat16).to(gl.float32)).to(gl.bfloat16)
-    fence_async_shared()
-    gl.thread_barrier()  # every warp has read chunk c: its slot takes the next tile's chunk
-    _reload(delta_desc, dbar, dsm, (it * KC + c + KC) % (KC + E), c, nxt_row0, has_next, NBYTES, BK)
-    vop = gl.convert_layout(value, gl.DotOperandLayout(operand_index=0, parent=mmax, k_width=2))
-    accr = warpgroup_mma(vop, v3.index(VOFF + c).permute((1, 0)), accr, is_async=True)
-    accr, vop = warpgroup_mma_wait(0, deps=[accr, vop])
-    v = value.to(gl.float32)
-    vcols: gl.constexpr = gl.SliceLayout(0, mma2)
-    s1 += _row_sum(v * v, BM, BK)
-    s5 += _row_sum(v * v * _readout_diag(dg, DOFF + c, vcols)[None, :], BM, BK)
-    return accr, s1, s5
-
-
-@gluon.jit
-def _readout_tc_done(accr, s1, s5, mma2: gl.constexpr, mmax: gl.constexpr):
-    """(s0, ..., s5) per row in mma2's row layout from the readout accumulator and the squares' sums."""
+def _readout_tc_done(accr, s1, mma2: gl.constexpr, mmax: gl.constexpr):
+    """(s0, s1, s2, s3, s4) per row in mma2's row layout from the readout accumulator and the squares' sum."""
     rows: gl.constexpr = gl.SliceLayout(1, mma2)
     pr = gl.arange(0, 8, gl.SliceLayout(0, mmax)) // 2
     s0 = gl.convert_layout(gl.sum(gl.where((pr == 0)[None, :], accr, 0.0), 1), rows)
@@ -206,18 +173,4 @@ def _readout_tc_done(accr, s1, s5, mma2: gl.constexpr, mmax: gl.constexpr):
     s3 = gl.convert_layout(gl.sum(gl.where((pr == 2)[None, :], accr, 0.0), 1), rows)
     s4 = gl.convert_layout(gl.sum(gl.where((pr == 3)[None, :], accr, 0.0), 1), rows)
     s1 = _row_done(s1, mma2)
-    s5 = _row_done(s5, mma2)
-    return s0, s1, s2, s3, s4, s5
-
-
-@gluon.jit
-def _stats_store(Stats, row0, s0, s1, s2, s3, s4, s5, BM: gl.constexpr, mma2: gl.constexpr):
-    stats_rows = Stats + (row0 + gl.arange(0, BM, gl.SliceLayout(1, mma2))).to(gl.int64) * 6
-    gl.store(stats_rows, s0)
-    gl.store(stats_rows + 1, s1)
-    gl.store(stats_rows + 2, s2)
-    gl.store(stats_rows + 3, s3)
-    gl.store(stats_rows + 4, s4)
-    gl.store(stats_rows + 5, s5)
-
-
+    return s0, s1, s2, s3, s4
