@@ -1,5 +1,7 @@
 """The sampled queries' plan: the measurements split between paired blocks on the same attention window, and each
-64-position group's draw (a fixed-size exchange of two offset systematic samples) with its inverse probabilities."""
+64-position group's draw (a fixed-size exchange of two offset systematic samples) with its inverse probabilities.
+Of every 64 positions, the two blocks of a pair keep LOW and HIGH (HIGH where the block's strength is spread over more
+of the panel's positions) and an unpaired block keeps 32. A position's inclusion probability is at least 1/32."""
 import torch
 import triton
 import triton.language as tl
@@ -131,7 +133,7 @@ def _assign(Strength, Square, Address, Owner, T: tl.constexpr, UNITS: tl.constex
 
 
 @triton.jit
-def _plan(Strength, Seeds, Map, Address, Position, Inverse, T: tl.constexpr, H: tl.constexpr, PANEL: tl.constexpr,
+def _plan(Strength, Square, Seeds, Map, Address, Position, Inverse, T: tl.constexpr, H: tl.constexpr, PANEL: tl.constexpr,
           Labels, ROWS: tl.constexpr, LABEL_ROW: tl.constexpr, Center):
     row, group = tl.program_id(0), tl.program_id(1)
     code = tl.load(Address + row * (T // PANEL) + group // (PANEL // 64))
@@ -139,8 +141,10 @@ def _plan(Strength, Seeds, Map, Address, Position, Inverse, T: tl.constexpr, H: 
     base = (code // 64) * 64 + (group % (PANEL // 64)) * keep
     p = tl.arange(0, 64)
     x = tl.load(Strength + row * T + group * 64 + p).to(tl.float64)
-    finite = (x == x) & (tl.abs(x) <= 3.4028234663852886e38)
-    clean = tl.where(finite, tl.maximum(x, 0.), 0.)
+    sq = tl.load(Square + row * T + group * 64 + p).to(tl.float64)
+    finite = ((x == x) & (tl.abs(x) <= 3.4028234663852886e38) &
+              (sq == sq) & (sq >= 0.) & (sq <= 3.4028234663852886e38))
+    clean = tl.where(finite, tl.maximum(x, 0.) / tl.maximum(sq + 6.4e-5, 1.e-20), 0.)
     biggest = tl.max(clean, 0)
     invalid = (tl.sum((~finite).to(tl.int32), 0) != 0) | (biggest <= 0.)
     weight = libdevice.sqrt(clean / tl.where(biggest > 0., biggest, 1.))
@@ -189,6 +193,6 @@ def plan(strength, square, seeds, maps, heads, batch_rows, low, high, panel, cen
     inv = torch.empty_like(pos, dtype=torch.float32)
     _assign[((layers + 1) // 2, units, panels)](strength, square, address, owner, t, units, layers,
                                               panel, low, high, num_warps=4, enable_fp_fusion=False)
-    _plan[(rows, t // 64)](strength, seeds, maps, address, pos, inv, t, heads, panel,
-                         labels, batch_rows, labels.stride(0), Center=center, num_warps=4, enable_fp_fusion=False)
+    _plan[(rows, t // 64)](strength, square, seeds, maps, address, pos, inv, t, heads, panel,
+                         labels, batch_rows, labels.stride(0), Center=center, num_warps=1, enable_fp_fusion=False)
     return owner, pos, inv

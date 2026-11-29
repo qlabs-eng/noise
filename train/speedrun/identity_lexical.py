@@ -1,4 +1,5 @@
-"""The Identity value tables' credits in token-id order: every update's plan and each step's operands."""
+"""The Identity value tables' credits in token-id order: every update's plan and each step's operands. The plan's
+sorted positions also order the embedding's gradient (id_kernels.wte_csr_to_bf16)."""
 import torch
 
 
@@ -8,7 +9,7 @@ WIDTH = 512
 
 
 def make_plan(rows):
-    # Per update: each position's slot among its row's tokens sorted by id, and where each id's run starts.
+    # Per update: each position's slot among its row's tokens sorted by id, each id's run start, and sorted positions.
     count = rows.shape[0]
     words, positions = rows.int().contiguous().sort(dim=1, stable=True)
     inverse = torch.empty_like(words)
@@ -16,7 +17,7 @@ def make_plan(rows):
     inverse.scatter_(1, positions, order)
     keys = torch.arange(VOCAB + 1, dtype=torch.int32, device=rows.device).expand(count, -1).contiguous()
     starts = torch.searchsorted(words, keys, out_int32=True)
-    return inverse, starts
+    return inverse, starts, positions.to(torch.int32)
 
 
 def allocate(model):
@@ -29,6 +30,7 @@ def bind_training_plan(model):
         target.copy_(source)
 
 
-def prepare(model, gates):
-    position, boundaries = (p.index_select(0, model.step_t.long().view(1))[0] for p in model.lexical_plan)
-    return (torch.stack(gates), position, model.lexical_sums), boundaries
+def prepare(model, gates, at):
+    """at: the update's index, (1,) int64."""
+    position, boundaries, wte_positions = (p.index_select(0, at)[0] for p in model.lexical_plan)
+    return (torch.stack(gates), position, model.lexical_sums), boundaries, wte_positions

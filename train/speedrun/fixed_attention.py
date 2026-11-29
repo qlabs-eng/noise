@@ -1,5 +1,6 @@
 """The clean forward's attention as one kernel: causal softmax attention over a left window (utils/model.py's
-`attention`: a query at s sees keys s - window to s) for (rows, 2048, 8, 64) bf16 q, k and v.
+`attention`: a query at s sees keys s - window to s) for head-major (slots, rows, 8, T, 64) bf16 q, k and v. It also
+stores each query's log-sum-exp, which the credit kernels reuse.
 
 A program takes 64 queries of one head and walks the 64-key tiles its window reaches, keeping a running maximum,
 sum and weighted value sum (online softmax, scores in log2 units). Only the tiles at the window's two edges are
@@ -14,10 +15,10 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 
 @gluon.jit
-def _load_pair(keys, values, barrier, ksm, vsm, slot, row, col, active, BS: gl.constexpr):
+def _load_pair(keys, values, barrier, ksm, vsm, slot, row, active, BS: gl.constexpr):
     mbarrier.expect(barrier.index(slot), 2 * BS * 64 * 2, pred=active)
-    tma.async_copy_global_to_shared(keys, [row, col], barrier.index(slot), ksm.index(slot), pred=active)
-    tma.async_copy_global_to_shared(values, [row, col], barrier.index(slot), vsm.index(slot), pred=active)
+    tma.async_copy_global_to_shared(keys, [row, 0], barrier.index(slot), ksm.index(slot), pred=active)
+    tma.async_copy_global_to_shared(values, [row, 0], barrier.index(slot), vsm.index(slot), pred=active)
 
 
 @gluon.jit
@@ -45,13 +46,14 @@ def _accumulate(scores, values, old_max, numer, denom, qpos, kpos, start, block,
 
 
 @gluon.jit
-def _direct_attention(queries, keys, values, Out, T: gl.constexpr, W: gl.constexpr,
+def _direct_attention(queries, keys, values, Out, LSE, T: gl.constexpr, W: gl.constexpr,
                       BQ: gl.constexpr, BS: gl.constexpr, STAGES: gl.constexpr):
     head = gl.program_id(0)
     tile = T // BQ - 1 - gl.program_id(1)
     start = tile * BQ
-    base = head // 8 * T
-    channel = (head % 8) * 64
+    out_base = (head // 8) * T
+    out_channel = (head % 8) * 64
+    base = head * T
     first = gl.maximum(0, (start - W) // BS)
     stop = (start + BQ - 1) // BS + 1
 
@@ -64,9 +66,9 @@ def _direct_attention(queries, keys, values, Out, T: gl.constexpr, W: gl.constex
     for j in gl.static_range(STAGES):
         mbarrier.init(bar.index(j), count=1)
     mbarrier.expect(qbar, BQ * 64 * 2)
-    tma.async_copy_global_to_shared(queries, [base + start, channel], qbar, qsm)
+    tma.async_copy_global_to_shared(queries, [base + start, 0], qbar, qsm)
     for j in gl.static_range(STAGES - 1):
-        _load_pair(keys, values, bar, ksm, vsm, j, base + (first + j) * BS, channel, first + j < stop, BS)
+        _load_pair(keys, values, bar, ksm, vsm, j, base + (first + j) * BS, first + j < stop, BS)
 
     s_layout: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1],
                                                       instr_shape=[16, BS, 16])
@@ -90,7 +92,7 @@ def _direct_attention(queries, keys, values, Out, T: gl.constexpr, W: gl.constex
         upcoming = block + STAGES - 1
         gl.thread_barrier()
         _load_pair(keys, values, bar, ksm, vsm, (index + STAGES - 1) % STAGES,
-                   base + upcoming * BS, channel, upcoming < stop, BS)
+                   base + upcoming * BS, upcoming < stop, BS)
         mbarrier.wait(bar.index(nxt), ((index + 1) // STAGES) & 1)
         following = warpgroup_mma(qsm, ksm.index(nxt).permute((1, 0)), zero, use_acc=False, is_async=True)
         numer, denom, old_max, prob = _accumulate(scores, vsm.index(slot), old_max, numer, denom, qpos, kpos,
@@ -103,26 +105,32 @@ def _direct_attention(queries, keys, values, Out, T: gl.constexpr, W: gl.constex
     mbarrier.invalidate(qbar)
     for j in gl.static_range(STAGES):
         mbarrier.invalidate(bar.index(j))
-    row = base + start + gl.arange(0, BQ, gl.SliceLayout(1, o_layout))
-    col = channel + gl.arange(0, 64, gl.SliceLayout(0, o_layout))
+
+    lg2_den = gl.inline_asm_elementwise(
+        "{ .reg .f32 f0, f1; mov.b32 f1, $1; lg2.approx.f32 f0, f1; mov.b32 $0, f0; }",
+        "=r,r", [denom], dtype=gl.float32, is_pure=True, pack=1)
+    lse = (old_max + lg2_den) * 0.6931471805599453
+    gl.store(LSE + head.to(gl.int64) * T + qpos, lse)
+
+    st_lay: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     den = gl.convert_layout(denom, gl.SliceLayout(1, o_layout))
-    gl.store(Out + row[:, None] * 512 + col[None, :], (numer / den[:, None]).to(gl.bfloat16))
+    out_bf = gl.convert_layout((numer / den[:, None]).to(gl.bfloat16), st_lay)
+    row = out_base + start + gl.arange(0, BQ, gl.SliceLayout(1, st_lay))
+    col = out_channel + gl.arange(0, 64, gl.SliceLayout(0, st_lay))
+    gl.store(Out + row[:, None].to(gl.int64) * 512 + col[None, :], out_bf)
 
 
-@torch.library.custom_op('fixed_attention::attention', mutates_args=())
-def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: int) -> torch.Tensor:
-    b, t, h, d = q.shape
+def attention_lse_slot(q_w: torch.Tensor, k_w: torch.Tensor, v_w: torch.Tensor,
+                       lse_w: torch.Tensor, slot: int, window: int,
+                       out: torch.Tensor) -> torch.Tensor:
+    """Slot `slot`'s attention: the (b, t, 512) bf16 output goes to out and each query's log-sum-exp to lse_w[slot]."""
+    q, k, v = q_w[slot], k_w[slot], v_w[slot]
+    b, h, t, d = q.shape
     bq, bs = 64, 64
     q_layout = gl.NVMMASharedLayout.get_default_for([bq, d], gl.bfloat16)
     kv_layout = gl.NVMMASharedLayout.get_default_for([bs, d], gl.bfloat16)
-    qdesc = TensorDescriptor.from_tensor(q.reshape(b * t, h * d), [bq, d], q_layout)
-    kdesc = TensorDescriptor.from_tensor(k.reshape(b * t, h * d), [bs, d], kv_layout)
-    vdesc = TensorDescriptor.from_tensor(v.reshape(b * t, h * d), [bs, d], kv_layout)
-    output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    _direct_attention[(b * h, t // bq)](qdesc, kdesc, vdesc, output, t, window, bq, bs, 3, num_warps=4)
-    return output
-
-
-@attention.register_fake
-def _(q, k, v, window):
-    return torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    qdesc = TensorDescriptor.from_tensor(q.view(b * h * t, d), [bq, d], q_layout)
+    kdesc = TensorDescriptor.from_tensor(k.view(b * h * t, d), [bs, d], kv_layout)
+    vdesc = TensorDescriptor.from_tensor(v.view(b * h * t, d), [bs, d], kv_layout)
+    _direct_attention[(b * h, t // bq)](qdesc, kdesc, vdesc, out, lse_w[slot], t, window, bq, bs, 3, num_warps=4)
+    return out

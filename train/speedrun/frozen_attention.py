@@ -1,3 +1,5 @@
+"""The raw value credits of the blocks whose queries and keys are frozen, as a Gluon (Hopper) kernel: each key's sum
+over its window's queries of attention probability (from the forward's q, k and log-sum-exp) times the query's hub."""
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import (
@@ -77,12 +79,12 @@ def _raw_kernel(k_desc, q_desc, h_desc, lse_desc, Out,
     rows = t0 + gl.arange(0, BT, gl.SliceLayout(1, mma_f))
     dims = gl.arange(0, 64, gl.SliceLayout(0, mma_f))
     start = (head // OUT_H).to(gl.int64) * T * OUT_H * 64 + (head % OUT_H) * 64
-    gl.store(Out + start + rows[:, None].to(gl.int64) * OUT_H * 64 + dims[None, :], raw64)
+    gl.store(Out + start + rows[:, None].to(gl.int64) * OUT_H * 64 + dims[None, :], raw64.to(gl.bfloat16))
 
 
 def raw_values(q, k, lse, hub, window, heads, out):
     h, t, d = q.shape
-    bt, bs, stages = 64, 32, 2
+    bt, bs, stages = 64, 64, 3
     kl = gl.NVMMASharedLayout.get_default_for([bt, d], gl.bfloat16)
     ql = gl.NVMMASharedLayout.get_default_for([bs, d], gl.bfloat16)
     kd = TensorDescriptor.from_tensor(k.contiguous().view(h * t, d), [bt, d], kl)
