@@ -1,5 +1,5 @@
-"""Identity-phase kernels: fused pieces of the identity step (forward_impl and identity_grad): the embedding gather,
-batched cuBLAS products, the blocks' and lambdas' credits, the embedding's gradient and the value gates' gradients."""
+"""Identity-phase kernels: embedding gather, batched cuBLAS products, block/lambda credits, wte CSR gradient,
+lm_head gradient product, and value-gate gradients."""
 import functools
 import torch
 import triton
@@ -40,8 +40,8 @@ def gather_id_embeddings(wte: torch.Tensor, owner_bank: torch.Tensor, ids: torch
     n_tok = b * t
     assert wte.is_contiguous() and owner_bank.is_contiguous() and n_tok % 4 == 0 and wte.shape[1] == 512
     ve4 = torch.empty((4, n_tok, 512), device=wte.device, dtype=wte.dtype)
-    x0 = torch.empty((n_tok, 512), device=wte.device, dtype=torch.float32)
-    mixed0 = torch.empty((n_tok, 512), device=wte.device, dtype=torch.float32)
+    x0 = torch.empty((n_tok, 512), device=wte.device, dtype=torch.bfloat16)
+    mixed0 = torch.empty((n_tok, 512), device=wte.device, dtype=torch.bfloat16)
     n1_0 = torch.empty((n_tok, 512), device=wte.device, dtype=torch.bfloat16)
     _gather_id_embeddings_kernel[(n_tok // 4, 5)](
         wte, owner_bank, ids.view(-1), lam_r, lam_0, ve4, x0, mixed0, n1_0,
@@ -61,21 +61,11 @@ def at_b_layers(As, Bs, out):
     count = len(As)
     p, q = As[0].shape[-1], Bs[0].shape[-1]
     k = As[0].numel() // p
-    assert count == len(Bs) and out.shape == (count, p, q) and out.is_contiguous()
+    assert count == len(Bs) == len(out) and all(x.shape == (p, q) and x.is_contiguous() for x in out)
     assert all(a.numel() == k * p for a in As) and all(b.numel() == k * q for b in Bs)
-    alpha, zero = _get_scales(out.device)
-    attention_wire._products(Bs, As, out.unbind(0), k, p, q, p, alpha, zero)
-
-
-def mm_batched_bf16(As, Bs, out):
-    """out[j] = bf16(As[j] @ Bs[j]) (fp32 accumulation) for len(As) pairs of (M, K) @ (K, N) bf16 matrices
-    in one cublasGemmBatchedEx call."""
-    count = len(As)
-    m, k = As[0].shape
-    n = Bs[0].shape[1]
-    assert count == len(Bs) and out.shape == (count, m, n) and out.is_contiguous()
-    alpha, zero = _get_scales(out.device)
-    attention_wire._products(Bs, As, out.unbind(0), k, m, n, k, alpha, zero, transpose=0)
+    alpha, zero = _get_scales(As[0].device)
+    algo = 99 if (count == 24 and p == 512 and q == 512 and k == 4096) else -1
+    attention_wire._products(Bs, As, tuple(out), k, p, q, alpha, zero, algo=algo)
 
 
 @triton.jit
@@ -100,7 +90,7 @@ def _block_and_scalar_credits_kernel(CreditTop, Ps, LamR, CredB, CtE4, CtScale, 
         if layer > 0:
             s = tl.load(LamR + layer).to(tl.float32) * s
     for j in tl.static_range(8):
-        tl.store(Partial + j * BLOCKS + pid, tl.sum(tl.sum(ct * tl.load(Ps[j] + off).to(tl.float32), axis=1), axis=0))
+        tl.store(Partial + j * BLOCKS + pid, tl.sum(tl.sum(ct * tl.load(Ps[j] + off, eviction_policy='evict_first').to(tl.float32), axis=1), axis=0))
 
 
 @triton.jit
@@ -127,9 +117,9 @@ def block_and_scalar_credits(credit_top, p0, p1, p2, p3, p4, p5, p6, p7, lam_r, 
     output streams of blocks 0-6): returns the blocks' credits bf16(credit_top * s_l), (8, N, 512), and x0's gain
     sum_l lam_0[l] * s_l + lam_r[0] * s_0 (x0's credit is the gain times credit_top), and writes
     grad_lam_r[l] = s_l * d_l and grad_lam_0[l] = s_l * d_0. Also returns the top credit in E4M3 with its row scales
-    and the layer scalars (cut_mlp.hidden_credits_rms)."""
+    and the layer scalars (cut_mlp.hidden_credits)."""
     n = credit_top.shape[0]
-    bt = 8
+    bt = 4
     blocks = n // bt
     assert n % bt == 0 and (blocks & (blocks - 1)) == 0
     dev = credit_top.device
@@ -141,7 +131,7 @@ def block_and_scalar_credits(credit_top, p0, p1, p2, p3, p4, p5, p6, p7, lam_r, 
     gain_out = torch.empty((1,), device=dev, dtype=torch.float32)
     _block_and_scalar_credits_kernel[(blocks,)](
         credit_top, (p0, p1, p2, p3, p4, p5, p6, p7), lam_r, credb, ct_e4, ct_sc, partial,
-        N=n, BLOCKS=blocks, BT=bt, num_warps=8)
+        N=n, BLOCKS=blocks, BT=bt, num_warps=4)
     _finish_scalars_kernel[(1,)](partial, lam_r, lam_0, grad_lam_r, grad_lam_0, gain_out, s8, BLOCKS=blocks, num_warps=4)
     return credb, gain_out, ct_e4, ct_sc, s8
 
@@ -167,49 +157,6 @@ def wte_csr_to_bf16(credit_top, gain_ptr, positions, starts, out_bf16):
 
 
 @triton.jit
-def _id_ve_gate_chunk(Z0, Z1, Z2, Z3, VE0, VE1, VE2, VE3, VC0, VC1, VC2, VC3,
-                       N0, N1, N2, N3, Part,
-                       N_TOK: tl.constexpr, BT: tl.constexpr, SK: tl.constexpr):
-    """One of SK token chunks of a gated block (slot) and head: the sum over tokens of slope * dot(value credit, value
-    embedding) * the block's normed input's first 32 channels; slope: the gate 2 sigmoid(z)'s central difference."""
-    sk = tl.program_id(0)
-    slot = tl.program_id(1)
-    head = tl.program_id(2)
-    ch = tl.arange(0, 32)
-    hd = tl.arange(0, 64)
-    acc = tl.zeros((32,), dtype=tl.float32)
-    chunk = N_TOK // SK
-    t_start = sk * chunk
-    log2e: tl.constexpr = 1.4426950408889634
-    for t0 in range(0, chunk, BT):
-        t = t_start + t0 + tl.arange(0, BT)
-        if slot == 0:
-            z = tl.load(Z0 + t * 8 + head).to(tl.float32)
-            ve = tl.load(VE0 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            vc = tl.load(VC0 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            xv = tl.load(N0 + t[:, None] * 512 + ch[None, :]).to(tl.float32)
-        elif slot == 1:
-            z = tl.load(Z1 + t * 8 + head).to(tl.float32)
-            ve = tl.load(VE1 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            vc = tl.load(VC1 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            xv = tl.load(N1 + t[:, None] * 512 + ch[None, :]).to(tl.float32)
-        elif slot == 2:
-            z = tl.load(Z2 + t * 8 + head).to(tl.float32)
-            ve = tl.load(VE2 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            vc = tl.load(VC2 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            xv = tl.load(N2 + t[:, None] * 512 + ch[None, :]).to(tl.float32)
-        else:
-            z = tl.load(Z3 + t * 8 + head).to(tl.float32)
-            ve = tl.load(VE3 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            vc = tl.load(VC3 + t[:, None] * 512 + head * 64 + hd[None, :]).to(tl.float32)
-            xv = tl.load(N3 + t[:, None] * 512 + ch[None, :]).to(tl.float32)
-        read = tl.sum(vc * ve, axis=1)
-        slope = (1.0 / (1.0 + tl.exp2(-(z + 0.1) * log2e)) - 1.0 / (1.0 + tl.exp2(-(z - 0.1) * log2e))) * 10.0
-        acc += tl.sum((slope * read)[:, None] * xv, axis=0)
-    tl.store(Part + ((slot * 8 + head) * SK + sk) * 32 + ch, acc)
-
-
-@triton.jit
 def _id_ve_gate_finish(Part, Outs, SK: tl.constexpr):
     idx = tl.arange(0, 256)
     ch = idx // 8
@@ -227,5 +174,44 @@ def value_gate_credits_into(zs, ves, vcredits, n1s, outs):
     sk = 16
     assert len(zs) == 4 and n_tok % (sk * 128) == 0
     part = torch.empty((4 * 8 * sk * 32,), device=zs[0].device, dtype=torch.float32)
-    _id_ve_gate_chunk[(sk, 4, 8)](*zs, *ves, *vcredits, *n1s, part, N_TOK=n_tok, BT=128, SK=sk, num_warps=4)
+    attention_wire._ve_gate_splitk_reduce[(sk, 4, 8)](
+        tuple(zs), tuple(n1s), None, part, n_tok, sk, tuple(ves), tuple(vcredits), num_warps=4)
     _id_ve_gate_finish[(1,)](part, tuple(outs), SK=sk, num_warps=4)
+
+
+@functools.cache
+def _head_scales(dev):
+    return (torch.full((), 0.015625, device=dev, dtype=torch.float32),
+            torch.zeros((), device=dev, dtype=torch.float32))
+
+
+def staged_head_product(hidden, response, out):
+    """Identity lm_head gradient written directly in bf16 into the wire via cuBLAS."""
+    alpha, zero = _head_scales(hidden.device)
+    n, d = hidden.shape
+    v = response.shape[1]
+    if n == 1024:
+        attention_wire._products([response], [hidden], [out], n, d, v, alpha, zero, algo=14)
+    else:
+        attention_wire._product(response, hidden, out, n, d, v, alpha, zero)
+
+def recenter_gate_logits(cut_model, optimizer, input_units=256):
+    def nb(xx):
+        return (xx.float() * torch.rsqrt(xx.float().square().mean(-1, True) + torch.finfo(torch.float32).eps)).bfloat16()
+    wt = nb(cut_model.transformer.wte.weight)
+    z = (cut_model.resid_lambdas[0] + cut_model.x0_lambdas[0]) * wt.float()
+    mb = optimizer.optimizers[0].mlp_publication.weights
+    h = (nb(z) @ mb['transformer.h.0.mlp.c_fc'][:input_units].T).float().relu().square().bfloat16()
+    zz = z + (h @ mb['transformer.h.0.mlp.c_proj'][:, :input_units].T).float()
+    x = nb(cut_model.resid_lambdas[1] * zz + cut_model.x0_lambdas[1] * wt.float())[:, :32].contiguous()
+    g = cut_model.transformer.h[1].attn.ve_gate.weight
+    ta = cut_model.value_embeds['1'].weight
+    old = (x @ g.bfloat16().T).float()
+    xm = x.float().mean(0)
+    bias = xm / xm.square().sum().clamp_min(1.e-8)
+    av = old.mean(0)
+    newav = av.lerp(torch.full_like(av, 1.6), 1.0)
+    ng = g.float() * 0.5 + torch.outer(newav - 0.5 * av, bias)
+    new = (x @ ng.bfloat16().T).float()
+    nu = (ta.view(4096, 8, 64).float() * (old.sigmoid() / new.sigmoid().clamp_min(1.e-6))[:, :, None]).view(4096, 512)
+    return ng, nu

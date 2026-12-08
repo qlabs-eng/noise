@@ -9,7 +9,6 @@ import triton.language as tl
 
 
 WINDOW = 6
-FIRST = 195
 VOCAB = 4096
 
 
@@ -59,12 +58,3 @@ def choose(counts, options, distances):
     costs = counts.double() @ distances
     which = costs.argmin(1)
     return options[which]
-
-
-def arrange(rows, options, distances):
-    source = rows[FIRST:].view(-1, WINDOW, *rows.shape[1:])
-    counts = edge_counts(source)
-    order = choose(counts, options, distances)
-    offsets = torch.arange(len(source), device=rows.device)[:, None] * WINDOW
-    physical = (order + offsets).flatten()
-    rows[FIRST:].copy_(rows[FIRST:].index_select(0, physical))

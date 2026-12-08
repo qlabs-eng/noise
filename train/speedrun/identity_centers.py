@@ -22,9 +22,9 @@ def _hub_dot_kernel(TG, O, HubOut, B: tl.constexpr, T: tl.constexpr, BM: tl.cons
     tl.store(HubOut + dst, tl.sum(hub * o, axis=1))
 
 
-def hub_dot(targets_o: torch.Tensor, o_all: torch.Tensor) -> torch.Tensor:
+def hub_dot(targets_o: torch.Tensor, o_all: torch.Tensor, skip0=False) -> torch.Tensor:
     layers, b, t, _ = o_all.shape
     assert layers == 8 and t % 32 == 0 and targets_o.is_contiguous() and o_all.is_contiguous()
     hub_out = torch.empty((layers, b, 8, t), device=o_all.device, dtype=torch.float32)
-    _hub_dot_kernel[(t // 32, b * 8, layers)](targets_o, o_all, hub_out, B=b, T=t, BM=32, num_warps=4)
+    _hub_dot_kernel[(t // 32, b * 8, layers-int(skip0))](targets_o[int(skip0):], o_all[int(skip0):], hub_out[int(skip0):], B=b, T=t, BM=32, num_warps=4)
     return hub_out
