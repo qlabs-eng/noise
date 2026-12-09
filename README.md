@@ -98,6 +98,7 @@ to `logs/`. `uv run utils/eval.py logs/val/final.pt` rescores a checkpoint.
 | 7 | 3.497 | #6 with root 4 on every update on drawn tokens (root 6 as its control), query credits on sampled tokens, 16-row updates throughout, Walsh–Hadamard frame products and fused kernels | 9.9 s | [Script](https://github.com/qlabs-eng/noise/blob/de9732b9882fdc21ff9be566f6f577f37be500a1/train/speedrun/run.py) | [@conglu1997](https://github.com/conglu1997) |
 | 8 | 3.497 | #7 with every row trained, a fixed depth-scaled end blend, fewer replayed positions and sampled readout terms | 7.0 s | [Script](https://github.com/qlabs-eng/noise/blob/38ede4198585896cd9219fefc618caee46d18a60/train/speedrun/run.py) | [@conglu1997](https://github.com/conglu1997) |
 | 9 | 3.497 | #8 with a third root at block 5, root 4 along a weight-built frame on fewer positions, short contexts early, a variance-gated ANVIL step and 8-bit credit products | 4.1 s | [Script](https://github.com/qlabs-eng/noise/blob/1219b61bfb76f20e55819f488f26f7bef9975dbd/train/speedrun/run.py) | [@conglu1997](https://github.com/conglu1997) |
+| 10 | 3.489 | #9 with a block-5 cross-KV replay, a block-1 MLP tangent carry, Identity replays of blocks 6–7, structural pruning and tying, timed document selection of 12,024 rows and NVSwitch collectives | 1.9 s | [Script](https://github.com/qlabs-eng/noise/blob/08f8063b92cf8e48f10c7b8dc94ac4626926b4e0/train/speedrun/run.py) | [@conglu1997](https://github.com/conglu1997) |
 
 ### Track 3: open architecture (30M)
 

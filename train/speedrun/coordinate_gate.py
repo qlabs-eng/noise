@@ -1,60 +1,77 @@
-"""The Cut's value-gate input credits: per coordinate of a gated block's input, the central difference of the heads'
-gates over +-radius, each weighted by its dot (gate_head_dot); tanh is PTX's tanh.approx.f32."""
-import torch
+"""The Cut's normalized value gates at two-sided moves along 32 rotated coordinate pairs
+and the unit direction of the remaining 480 channels. The move is 0.01 of the input's
+Euclidean length (RMS floored at 1e-6). Uses PTX tanh.approx.f32."""
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def _pick(ptrs, layer, L: tl.constexpr):
+def _pick(ptrs, slot):
     out = ptrs[0]
-    for i in tl.static_range(1, L):
-        out = tl.where(layer == i, ptrs[i], out)
+    for i in tl.static_range(1, 4):
+        out = tl.where(slot == i, ptrs[i], out)
     return out
 
 
 @triton.jit
-def _direct(Blocks, Weights, Out, Dots, L: tl.constexpr, XS: tl.constexpr,
-    N: tl.constexpr, D: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
-           SIGMA: tl.constexpr, EPS: tl.constexpr, BT: tl.constexpr):
-    tt = tl.program_id(0) * BT + tl.arange(0, BT)
-    layer = tl.program_id(1)
-    row = layer * N + tt
-    X = _pick(Blocks, layer, L)
-    W = _pick(Weights, layer, L)
-    dd = tl.arange(0, D)
-    kk = tl.arange(0, K)
-    x = tl.load(X + tt[:, None] * XS + dd[None, :], tt[:, None] < N, 0).to(tl.float32)
-    xk = tl.load(X + tt[:, None] * XS + kk[None, :], tt[:, None] < N, 0).to(tl.float32)
-    sq = tl.sum(x * x, 1) / D
-    radius = SIGMA * D**.5 * tl.maximum(tl.sqrt(sq), 1e-6)
-    inv_r = 0.5 / radius
-    r2_d = (radius * radius) / D
-    two_r_d = (2.0 * radius) / D
-    half_plus_inv = 0.5 * tl.rsqrt(sq[:, None] + two_r_d[:, None] * x + r2_d[:, None] + EPS)
-    half_minus_inv = 0.5 * tl.rsqrt(sq[:, None] - two_r_d[:, None] * x + r2_d[:, None] + EPS)
-    acc = tl.full((BT, D), 0, tl.float32)
-    for h in tl.static_range(H):
-        wk = tl.load(W + h * K + kk).to(tl.float32)
-        base = tl.sum(xk * wk[None, :], 1)[:, None]
-        kappa = tl.load(Dots + row * H + h, tt < N, other=0.)[:, None]
-        weight = tl.load(W + h * K + dd, dd < K, 0).to(tl.float32)[None, :]
-        rw = tl.where(dd[None, :] < K, radius[:, None] * weight, 0.0)
-        sp = tl.inline_asm_elementwise('tanh.approx.f32 $0, $1;', '=r,r', [(base + rw) * half_plus_inv], dtype=tl.float32,
-            is_pure=True, pack=1)
-        sm = tl.inline_asm_elementwise('tanh.approx.f32 $0, $1;', '=r,r', [(base - rw) * half_minus_inv], dtype=tl.float32,
-            is_pure=True, pack=1)
-        acc += (sp - sm) * kappa
-    tl.store(Out + row[:, None] * D + dd[None, :], acc * inv_r[:, None], tt[:, None] < N)
+def _tanh(value):
+    return tl.inline_asm_elementwise('tanh.approx.f32 $0, $1;', '=r,r', [value], tl.float32, True, 1)
 
 
-def gate_inputs_direct(blocks, weights, sigma: float, dots):
-    layers, bt = len(blocks), 2
-    d = blocks[0].shape[-1]
-    n = blocks[0].numel() // d
-    h, k = weights[0].shape
-    xs = blocks[0].stride(-2)
-    out = torch.empty((layers, n, d), device=dots.device, dtype=torch.float32)
-    _direct[(triton.cdiv(n, bt), layers)](tuple(blocks), tuple(weights), out, dots, layers, xs,
-        n, d, h, k, sigma, 1.1920928955078125e-7, bt, num_warps=4, enable_fp_fusion=True)
-    return out.unbind(0)
+@triton.jit
+def _packed(Blocks, Weights, Dots, Squares, Out, N: tl.constexpr, BT: tl.constexpr):
+    slot = tl.program_id(1)
+    token = tl.program_id(0) * BT + tl.arange(0, BT)
+    row = slot * N + token
+    X, W = _pick(Blocks, slot), _pick(Weights, slot)
+    pair = tl.arange(0, 16)
+    first = tl.load(X + token[:, None] * 512 + pair[None, :]).to(tl.float32)
+    second = tl.load(X + token[:, None] * 512 + pair[None, :] + 16).to(tl.float32)
+    sq = tl.load(Squares + 2 * slot * N + token)
+    tail = tl.sqrt(tl.load(Squares + (2 * slot + 1) * N + token))
+    radius = 0.01 * 512**0.5 * tl.maximum(tl.sqrt(sq), 1.0e-6)
+    factor = 2.0 * radius * (1.0 / 512.0)
+    moved = sq + radius * radius * (1.0 / 512.0) + 1.1920928955078125e-7
+    tail_plus = 0.5 * tl.rsqrt(moved + factor * tail)
+    tail_minus = 0.5 * tl.rsqrt(moved - factor * tail)
+    u: tl.constexpr = 0.7071067811865476
+    projected = u * (first + second)
+    other_shift = (u * factor)[:, None] * (first - second)
+    other_plus = 0.5 * tl.rsqrt(moved[:, None] + other_shift)
+    other_minus = 0.5 * tl.rsqrt(moved[:, None] - other_shift)
+    other_sum = tl.full((BT, 16), 0.0, tl.float32)
+    shift = factor[:, None] * projected
+    norm_plus = 0.5 * tl.rsqrt(moved[:, None] + shift)
+    norm_minus = 0.5 * tl.rsqrt(moved[:, None] - shift)
+    response = tl.full((BT, 16), 0.0, tl.float32)
+    tail_response = tl.full((BT,), 0.0, tl.float32)
+    for head in tl.static_range(8):
+        wa = tl.load(W + head * 32 + pair).to(tl.float32)
+        wb = tl.load(W + head * 32 + pair + 16).to(tl.float32)
+        base = tl.sum(first * wa[None, :] + second * wb[None, :], 1)
+        credit = tl.load(Dots + row * 8 + head)
+        delta = radius[:, None] * (u * (wa + wb))[None, :]
+        other_delta = radius[:, None] * (u * (wa - wb))[None, :]
+        other_sum += credit[:, None] * (
+            _tanh((base[:, None] + other_delta) * other_plus)
+            - _tanh((base[:, None] - other_delta) * other_minus)
+        )
+        response += credit[:, None] * (
+            _tanh((base[:, None] + delta) * norm_plus)
+            - _tanh((base[:, None] - delta) * norm_minus)
+        )
+        tail_response += credit * (_tanh(base * tail_plus) - _tanh(base * tail_minus))
+    low = (response + other_sum) * (0.5 * u / radius)[:, None]
+    high = (response - other_sum) * (0.5 * u / radius)[:, None]
+    pos = Out + row[:, None] * 33 + pair[None, :]
+    tl.store(pos, low)
+    tl.store(pos + 16, high)
+    tl.store(Out + row * 33 + 32, tail_response * (0.5 / radius) / tl.maximum(tail, 1.0e-20))
+
+
+def probe_gate_inputs(blocks, weights, dots, squares):
+    n = dots.numel() // 32
+    out = dots.new_empty((4, n, 33))
+    bt, nw = (16, 4) if n <= 4096 else (8, 1)
+    _packed[(n // bt, 4)](tuple(blocks), tuple(weights), dots, squares, out, n, bt, num_warps=nw, enable_fp_fusion=True)
+    return out
