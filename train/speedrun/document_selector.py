@@ -1,13 +1,17 @@
+"""Document-fragment deficit selection and half-context span packing."""
 import numpy as np
+import torch
+import plan_host
 
 
+DEFICIT_EXPONENT = 3.0
 WINDOW = 32
 RANK_SPAN = 16
 
 
 def document_fragments(rows):
     height, width = rows.shape
-    starts = np.flatnonzero(rows == rows[0, 0])
+    starts = plan_host.doc_starts(rows)
     edges = np.union1d(starts, np.arange(height + 1) * width)
     doc = np.searchsorted(starts, edges[:-1], side="right") - 1
     row = edges[:-1] // width
@@ -148,8 +152,8 @@ def joint_swaps(doc, row, length, size, omitted, options, native):
     return chosen
 
 
-def choose_rows(rows, batches, mask, omissions, identity, difficulty):
-    doc, row, length = document_fragments(rows)
+def choose_rows(rows, batches, mask, omissions, identity, difficulty, fragments):
+    doc, row, length = fragments
     size = np.bincount(doc, weights=length)
     offsets, native = windows(batches, mask, omissions, difficulty)
     flat = batches.reshape(-1)
@@ -167,4 +171,133 @@ def choose_rows(rows, batches, mask, omissions, identity, difficulty):
     used = selected.reshape(batches.shape)[mask].reshape(-1)
     if len(np.unique(np.r_[used, identity])) != len(used) + len(identity):
         raise ValueError("duplicate training row")
-    return used
+    return used, (doc, row, length)
+
+
+def solve_counts(layout, eligible, target, width=2049):
+    """Price constrained whole-row selection in document order.
+
+    A real vertex represents a row spanning at least two documents.
+    Each document split across rows becomes an edge. Virtual vertices
+    reset the state at exact row/sequence boundaries. All complete rows
+    strictly inside a single document contribute only via their count.
+    """
+    doc, row, length = layout
+    n = len(eligible)
+    counts = np.bincount(row)
+    after = counts.cumsum()
+    first, last = after - counts, after - 1
+    separate = (doc[first[1:]] != doc[last[:-1]])
+    reset = np.r_[0, np.flatnonzero(separate) + 1, n]
+    span = np.flatnonzero(counts >= 2)
+    vertices = np.sort(np.r_[2 * reset, 2 * span + 1])
+    real = (vertices % 2 != 0)
+    start = (vertices[:-1] + 1) // 2
+    stop = vertices[1:] // 2
+    a = np.zeros(len(vertices))
+    b = np.zeros(len(vertices))
+    a[real] = length[last[span]]
+    b[real] = length[first[span]]
+    size = a[:-1] + b[1:] + (stop - start) * width
+    assert (size > 0).all()
+    internal = np.r_[0, eligible.cumsum()]
+    capacities = internal[stop] - internal[start]
+    data = np.zeros((len(size), 6), dtype=np.float64)
+    data[:, 0] = a[:-1] / size
+    data[:, 1] = b[1:] / size
+    data[:, 2] = width / size
+    data[:, 3] = capacities
+    data[real[1:], 4] = eligible[span]
+    data[real[1:], 5] = counts[span] - 2
+    back = np.empty((len(data), 2), dtype=np.int32)
+    solution = np.empty_like(back)
+    low, high = 0., float(counts.max() + 1)
+    best_count = 0
+    best = np.zeros_like(solution)
+    for _ in range(32):
+        price = (low + high) * 0.5
+        count = plan_host.lib.document_path(len(data), data.ctypes.data, price,
+                                            back.ctypes.data, solution.ctypes.data)
+        if count > target:
+            high = price
+        else:
+            low = price
+            if count > best_count:
+                best_count = count
+                best[:] = solution
+            if count == target:
+                break
+    return counts, span, real, capacities, best_count, best
+
+
+def solve_path(layout, eligible, original, solution):
+    doc, row, length = layout
+    n = len(eligible)
+    target = original.sum()
+    counts, span, real, capacities, best_count, best = solution
+    # For equivalent internal rows preserve native omissions first.
+    omitted = np.zeros(n, dtype=bool)
+    omitted[span] = best[real[1:], 1]
+    pure = np.flatnonzero(eligible & (counts == 1))
+    edge = np.repeat(np.arange(len(capacities)), capacities)
+    order = np.lexsort((~original[pure], edge))
+    base = capacities.cumsum() - capacities
+    within = np.arange(len(pure)) - base[edge]
+    omitted[pure[order]] = within < best[edge, 0]
+    assert omitted.sum() == best_count
+    # If ties cause a discontinuous count jump, finish at the exact budget
+    # with marginal additions from the lower-omission solution.
+    if best_count < target:
+        fraction = length / np.bincount(doc, weights=length)[doc]
+        gone = np.bincount(doc, weights=fraction * omitted[row])
+        increment = np.bincount(row, weights=(gone[doc] + fraction)**DEFICIT_EXPONENT
+                                        - gone[doc]**DEFICIT_EXPONENT)
+        candidates = np.flatnonzero(eligible & ~omitted)
+        pick = increment[candidates].argsort()[:target - best_count]
+        omitted[candidates[pick]] = True
+    assert omitted.sum() == target and not (omitted & ~eligible).any()
+    return omitted, best_count
+
+
+def refine(layout, used, reserved, active, difficulty, path=None):
+    original = np.ones(len(difficulty), dtype=bool)
+    original[reserved] = False
+    original[used] = False
+    eligible = original.copy()
+    eligible[used[active]] = True
+    if path is None:
+        path_solution = solve_counts(layout, eligible, int(original.sum()))
+    else:
+        path_mask, path_target, path_solution = path
+        assert np.array_equal(eligible, path_mask) and original.sum() == path_target
+    omitted, _ = solve_path(layout, eligible, original, path_solution)
+    dst = np.flatnonzero(omitted[used])
+    src = np.flatnonzero(original & ~omitted)
+    assert len(dst) == len(src)
+    used[dst[difficulty[used[dst]].argsort()]] = src[difficulty[src].argsort()]
+    assert not omitted[used].any()
+    assert len(np.unique(np.r_[used, reserved])) == len(used) + len(reserved)
+
+
+
+
+
+def panel(rows, orders):
+    # One 1024-token context per original row goes in the first four slots.
+    # Prefer contexts with many *different* examples of local repetition, not
+    # those dominated by a few repeated words. Only the inputs are used.
+    n = rows.shape[0]
+    x = rows[:, :, :-1].reshape(n, 8, 1024).int()
+    t = torch.arange(1024, device=x.device, dtype=x.dtype)
+    keyed = torch.sort((x << 10) + t, dim=-1).values
+    ids = keyed >> 10
+    repeated = (ids[:, :, 1:] == ids[:, :, :-1])
+    gap = keyed[:, :, 1:] - keyed[:, :, :-1]
+    first = torch.nn.functional.pad(~repeated[:, :, :-1], (1, 0), value=True)
+    diverse = (first & repeated & (gap <= 64) & (gap >= 2)).sum(-1)
+    # Flip the pair iff the original second half has a strictly higher count.
+    old = orders[:, :, 0]
+    front, back = old[:, :4], old[:, 4:]
+    flip = diverse.gather(1, back) > diverse.gather(1, front)
+    order = torch.cat((torch.where(flip, back, front), torch.where(flip, front, back)), 1)
+    return order.unsqueeze(-1).expand_as(orders)
