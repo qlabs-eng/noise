@@ -1,11 +1,11 @@
 {
-  "val_loss": 3.489035446854199,
-  "train_seconds": 1.93,
-  "steps": 717,
-  "identity_steps": 225,
-  "cut_steps": 492,
-  "seqs": 12024,
-  "tokens": 24625152,
-  "peak_cuda_gb": 5.805,
-  "average_samples": 48
+  "val_loss": 3.4876596577027263,
+  "train_seconds": 0.88,
+  "steps": 393,
+  "identity_steps": 123,
+  "cut_steps": 270,
+  "seqs": 11416,
+  "tokens": 23379968,
+  "peak_cuda_gb": 8.882,
+  "average_samples": 24
 }
